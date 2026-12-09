@@ -1170,13 +1170,13 @@ class TestDialect:
         from sqlalchemy import table
 
         dialect = OpteryxDialect()
-        plain = table("countries", column("iso_alpha2"), schema="demo.geopolitics")
+        plain = table("countries", column("iso_alpha2"), schema="public.geopolitics")
         sql = str(select(plain.c.iso_alpha2).compile(dialect=dialect))
-        assert "FROM demo.geopolitics.countries" in sql
+        assert "FROM public.geopolitics.countries" in sql
 
-        mixed = table("Planets", column("Name"), schema="demo.Space Data")
+        mixed = table("Planets", column("Name"), schema="public.Space Data")
         sql = str(select(mixed.c.Name).compile(dialect=dialect))
-        assert 'FROM demo."Space Data"."Planets"' in sql
+        assert 'FROM public."Space Data"."Planets"' in sql
 
 
 class TestIntrospection:
