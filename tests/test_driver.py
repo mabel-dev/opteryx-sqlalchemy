@@ -11,6 +11,7 @@ import requests
 from sqlalchemy_dialect import dbapi
 from sqlalchemy_dialect.dialect import OpteryxDialect
 from sqlalchemy_dialect.dialect import _quote_identifier
+from tests.fakes import FakeService
 
 
 class TestRedactSecret:
@@ -542,17 +543,10 @@ class TestCursor:
             "total_rows": 3,
         }
 
-        # The second page comes from the /results endpoint: column by column,
-        # each column carrying its type.
+        # The second page comes from OData's /api/v4/job/{id}, as row objects.
         second_get = MagicMock()
         second_get.status_code = 200
-        second_get.json.return_value = {
-            "total_rows": 3,
-            "data": [
-                {"name": "id", "type": "INT64", "values": [3]},
-                {"name": "name", "type": "VARCHAR", "values": ["c"]},
-            ],
-        }
+        second_get.json.return_value = {"value": [{"id": 3, "name": "c"}]}
 
         # The first call is the status poll (whose payload is reused for the
         # first page of rows), the second is the paginated results page
@@ -839,37 +833,58 @@ _COMPLETED = {"execution_id": "h", "status": "COMPLETED"}
 
 
 class TestTypedResults:
-    """Result pages from /results carry column types; the cursor uses them."""
+    """Completion carries column types; OData's rows are converted with them."""
 
-    PAGE = {
-        "total_rows": 2,
-        "data": [
-            {
-                "name": "launched",
-                "type": "TIMESTAMP[us]",
-                "values": ["1957-10-04T19:28:00+00:00", None],
-            },
-            {"name": "day", "type": "DATE", "values": ["1996-01-02", "2024-02-29"]},
-            {"name": "price", "type": "DECIMAL(15, 2)", "values": [172799.49, 0.1]},
-            {"name": "ratio", "type": "FLOAT64", "values": [2.5, None]},
-            {"name": "n", "type": "INT64", "values": [1, 2]},
-            {"name": "company", "type": "VARCHAR", "values": ["RVSN USSR", "NASA"]},
-            {"name": "tags", "type": "ARRAY", "values": [["a", "b"], []]},
-        ],
-    }
+    COLUMNS = [
+        ("launched", "TIMESTAMP[us]"),
+        ("day", "DATE"),
+        ("price", "DECIMAL(15, 2)"),
+        ("ratio", "FLOAT64"),
+        ("n", "INT64"),
+        ("company", "VARCHAR"),
+        ("tags", "ARRAY"),
+    ]
+    ROWS = [
+        {
+            "launched": "1957-10-04T19:28:00+00:00",
+            "day": "1996-01-02",
+            "price": 172799.49,
+            "ratio": 2.5,
+            "n": 1,
+            "company": "RVSN USSR",
+            "tags": ["a", "b"],
+        },
+        {
+            "launched": None,
+            "day": "2024-02-29",
+            "price": 0.1,
+            "ratio": None,
+            "n": 2,
+            "company": "NASA",
+            "tags": [],
+        },
+    ]
 
-    @patch("requests.Session.post")
-    @patch("requests.Session.get")
-    def test_types_and_values(self, mock_get, mock_post):
+    @staticmethod
+    def _run(service, sql="SELECT 1", **cursor_attrs):
+        with (
+            patch("requests.Session.post") as mock_post,
+            patch("requests.Session.get", side_effect=service.get),
+        ):
+            mock_post.return_value = _response(json_body={"execution_id": "h"})
+            conn = dbapi.Connection()
+            cursor = conn.cursor()
+            for name, value in cursor_attrs.items():
+                setattr(cursor, name, value)
+            cursor.execute(sql)
+            return cursor, cursor.fetchall()
+
+    def test_types_and_values(self):
         import datetime
         import decimal
 
-        mock_post.return_value = _response(json_body={"execution_id": "h"})
-        mock_get.side_effect = [_response(json_body=_COMPLETED), _response(json_body=self.PAGE)]
-
-        conn = dbapi.Connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT 1")
+        service = FakeService(rows=self.ROWS, columns=self.COLUMNS)
+        cursor, (first, second) = self._run(service)
 
         assert [d[0] for d in cursor.description] == [
             "launched", "day", "price", "ratio", "n", "company", "tags"
@@ -882,7 +897,6 @@ class TestTypedResults:
         assert cursor.description[5][1] == dbapi.STRING
         assert cursor.description[5][1] != dbapi.DATETIME
 
-        first, second = cursor.fetchall()
         assert first == (
             datetime.datetime(1957, 10, 4, 19, 28, tzinfo=datetime.timezone.utc),
             datetime.date(1996, 1, 2),
@@ -895,65 +909,85 @@ class TestTypedResults:
         assert second[0] is None
         assert second[2] == decimal.Decimal("0.1")
 
-        # The page was requested from /results with num_rows inside the API's range.
-        url, kwargs = mock_get.call_args_list[1][0][0], mock_get.call_args_list[1][1]
-        assert url.endswith("/api/v1/jobs/h/results")
-        assert kwargs["params"] == {"num_rows": 10_000, "offset": 0}
-        conn.close()
+        # Rows were read from OData's job route, not the jobs service.
+        (url, params), = service.odata_calls
+        assert url == "http://odata.opteryx.app:8000/api/v4/job/h"
+        assert params == {"$top": 10_000}
 
-    @patch("requests.Session.post")
-    @patch("requests.Session.get")
-    def test_empty_result_keeps_columns(self, mock_get, mock_post):
-        """An empty result declares its columns without values: no phantom row."""
-        mock_post.return_value = _response(json_body={"execution_id": "h"})
-        empty = {"total_rows": 0, "data": [{"name": "id", "type": "INT64"}]}
-        mock_get.side_effect = [_response(json_body=_COMPLETED), _response(json_body=empty)]
-
-        conn = dbapi.Connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT id FROM t WHERE FALSE")
+    def test_empty_result_keeps_columns(self):
+        """An empty result declares its columns: no phantom row, and no read for rows."""
+        service = FakeService(rows=[], columns=[("id", "INT64")])
+        cursor, rows = self._run(service, "SELECT id FROM t WHERE FALSE")
         assert cursor.description == [("id", "INT64", None, None, None, None, None)]
-        assert cursor.fetchall() == []
-        conn.close()
+        assert rows == []
+        assert service.odata_calls == []
 
-    @patch("requests.Session.post")
-    @patch("requests.Session.get")
-    def test_falls_back_to_download(self, mock_get, mock_post):
-        """If /results can't serve the job, rows come from /download as before (untyped)."""
-        import requests as _requests
-
-        mock_post.return_value = _response(json_body={"execution_id": "h"})
-        not_found = _response(status_code=404)
-        not_found.raise_for_status.side_effect = _requests.exceptions.HTTPError(
-            response=not_found
+    def test_rows_follow_the_description_order(self):
+        """Row objects are read by name, so a column called `values` is just a column."""
+        service = FakeService(
+            rows=[{"values": 1, "name": "a"}], columns=[("name", "VARCHAR"), ("values", "INT64")]
         )
-        ndjson = _response(text='{"id": 1, "name": "a"}\n{"id": 2, "name": "b"}')
-        mock_get.side_effect = [_response(json_body=_COMPLETED), not_found, ndjson]
+        _, rows = self._run(service)
+        assert rows == [("a", 1)]
 
-        conn = dbapi.Connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT id, name FROM t")
-        assert cursor.fetchall() == [(1, "a"), (2, "b")]
-        assert cursor.description[0] == ("id", None, None, None, None, None, None)
-        assert mock_get.call_args_list[2][0][0].endswith("/api/v1/jobs/h/download")
-        conn.close()
+    def test_later_pages_ask_for_a_range_of_row_numbers(self):
+        service = FakeService.counting(150)
+        _, rows = self._run(service, _opteryx_max_row_buffer=100)
+        assert [r[0] for r in rows] == list(range(150))
+        filters = [params.get("$filter") for _, params in service.odata_calls]
+        assert filters == [None, "__opteryx_row_number ge 100"]
 
-    @patch("requests.Session.post")
-    @patch("requests.Session.get")
-    def test_ndjson_format_uses_download(self, mock_get, mock_post):
-        mock_post.return_value = _response(json_body={"execution_id": "h"})
-        ndjson = _response(text='{"id": 1}')
-        mock_get.side_effect = [_response(json_body=_COMPLETED), ndjson]
+    def test_results_without_row_numbers_are_paged_with_skip(self):
+        service = FakeService.counting(150, row_numbers=False)
+        _, rows = self._run(service, _opteryx_max_row_buffer=100)
+        assert [r[0] for r in rows] == list(range(150))
+        assert service.odata_calls[-1][1] == {"$top": 100, "$skip": 100}
 
-        conn = dbapi.Connection()
-        cursor = conn.cursor()
-        cursor._opteryx_result_format = "ndjson"
-        cursor.execute("SELECT id FROM t")
-        assert cursor.fetchall() == [(1,)]
-        url, kwargs = mock_get.call_args_list[1][0][0], mock_get.call_args_list[1][1]
-        assert url.endswith("/download")
-        assert kwargs["params"]["file_format"] == "json"
-        conn.close()
+    @pytest.mark.parametrize(
+        "status_code,error",
+        [
+            (401, dbapi.OperationalError),
+            (403, dbapi.OperationalError),
+            (410, dbapi.OperationalError),
+            (404, dbapi.ProgrammingError),
+            (409, dbapi.DatabaseError),
+            (500, dbapi.DatabaseError),
+        ],
+    )
+    def test_odata_failures_raise_and_rows_never_come_from_jobs(self, status_code, error):
+        """OData is the only source of rows: a failure there is an error, not a fallback."""
+        service = FakeService.counting(2, odata_status=status_code)
+        with pytest.raises(error):
+            self._run(service)
+        row_reads = [
+            params for url, params in service.calls
+            if url.endswith("/results") and params.get("num_rows")
+        ]  # fmt: skip
+        assert row_reads == []
+
+    def test_unreachable_odata_is_an_operational_error(self):
+        service = FakeService.counting(2)
+
+        def get(url, params=None, timeout=None, **kwargs):
+            if "/api/v4/job/" in url:
+                raise requests.exceptions.ConnectionError("no route to host")
+            return service.get(url, params=params, timeout=timeout)
+
+        with (
+            patch("requests.Session.post") as mock_post,
+            patch("requests.Session.get", side_effect=get),
+        ):
+            mock_post.return_value = _response(json_body={"execution_id": "h"})
+            with pytest.raises(dbapi.OperationalError, match="Connection error"):
+                dbapi.Connection().cursor().execute("SELECT n FROM t")
+
+    def test_ndjson_keeps_values_as_json_delivers_them(self):
+        service = FakeService(rows=self.ROWS[:1], columns=self.COLUMNS[:2])
+        cursor, rows = self._run(service, _opteryx_result_format="ndjson")
+        assert rows == [("1957-10-04T19:28:00+00:00", "1996-01-02")]
+        assert cursor.description[0][1] == "TIMESTAMP[us]"
+        (_, params), = service.odata_calls
+        assert params["$format"] == "jsonl"
 
     @pytest.mark.parametrize(
         "text,expected",
@@ -980,86 +1014,66 @@ class TestTypedResults:
 class TestStreaming:
     """Pages are read as rows are fetched when streaming, all at once otherwise."""
 
-    @staticmethod
-    def _fake_jobs(total, include_total=True):
-        """A GET side effect serving a COMPLETED job and /results pages of `total` rows.
-
-        Returns (side_effect, offsets) where offsets records each page request.
-        """
-        offsets = []
-
-        def get(url, params=None, timeout=None):
-            if url.endswith("/results"):
-                offset, num_rows = params["offset"], params["num_rows"]
-                offsets.append(offset)
-                values = list(range(offset, min(offset + num_rows, total)))
-                body = {"data": [{"name": "n", "type": "INT64", "values": values}]}
-                if include_total:
-                    body["total_rows"] = total
-                return _response(json_body=body)
-            return _response(json_body=_COMPLETED)
-
-        return get, offsets
-
     def _cursor(self, mock_get, mock_post, total, stream, page=100, include_total=True):
         mock_post.return_value = _response(json_body={"execution_id": "h"})
-        mock_get.side_effect, offsets = self._fake_jobs(total, include_total)
+        service = FakeService.counting(total, include_total=include_total)
+        mock_get.side_effect = service.get
         cursor = dbapi.Connection().cursor()
         cursor._opteryx_stream_results_requested = stream
         cursor._opteryx_max_row_buffer = page
-        return cursor, offsets
+        return cursor, service
 
     @patch("requests.Session.post")
     @patch("requests.Session.get")
     def test_streaming_reads_pages_on_demand(self, mock_get, mock_post):
-        cursor, offsets = self._cursor(mock_get, mock_post, total=250, stream=True)
+        cursor, service = self._cursor(mock_get, mock_post, total=250, stream=True)
         cursor.execute("SELECT n FROM t")
-        assert offsets == [0]  # only the first page, for the description
+        assert service.odata_offsets == [0]  # only the first page
         assert cursor.description[0][0] == "n"
         assert cursor.rowcount == 250  # from total_rows, not counted locally
 
         assert [r[0] for r in cursor.fetchmany(150)] == list(range(150))
-        assert offsets == [0, 100]
+        assert service.odata_offsets == [0, 100]
         # Rows already handed out are dropped from the buffer.
         assert len(cursor._rows) - cursor._row_index == 50
 
         assert [r[0] for r in cursor.fetchall()] == list(range(150, 250))
-        assert offsets == [0, 100, 200]
+        assert service.odata_offsets == [0, 100, 200]
         assert cursor.fetchone() is None
-        assert offsets == [0, 100, 200]  # no request past the end
+        assert service.odata_offsets == [0, 100, 200]  # no request past the end
 
     @patch("requests.Session.post")
     @patch("requests.Session.get")
     def test_streaming_without_total_rows(self, mock_get, mock_post):
-        cursor, offsets = self._cursor(
+        cursor, service = self._cursor(
             mock_get, mock_post, total=150, stream=True, include_total=False
         )
         cursor.execute("SELECT n FROM t")
         assert cursor.rowcount == -1
         assert [r[0] for r in cursor] == list(range(150))
-        assert offsets == [0, 100]  # the short second page ends the read
+        assert service.odata_offsets == [0, 100]  # the short second page ends the read
 
     @patch("requests.Session.post")
     @patch("requests.Session.get")
     def test_default_reads_every_page_at_execute(self, mock_get, mock_post):
-        cursor, offsets = self._cursor(mock_get, mock_post, total=250, stream=False)
+        cursor, service = self._cursor(mock_get, mock_post, total=250, stream=False)
         cursor.execute("SELECT n FROM t")
-        # Pages after the first are read concurrently, so in no fixed order.
-        assert sorted(offsets) == [0, 100, 200]
+        # Pages are read concurrently, so in no fixed order.
+        assert sorted(service.odata_offsets) == [0, 100, 200]
         assert [r[0] for r in cursor._rows] == list(range(250))
         assert cursor.rowcount == 250
         assert len(cursor.fetchall()) == 250
 
     @patch("requests.Session.post")
     @patch("requests.Session.get")
-    def test_page_size_is_clamped_to_what_results_serves(self, mock_get, mock_post):
+    def test_page_size_is_clamped(self, mock_get, mock_post):
         """A buffer above 10000 used to make a full page look short and end the read."""
-        cursor, offsets = self._cursor(
+        cursor, service = self._cursor(
             mock_get, mock_post, total=10_050, stream=False, page=20_000, include_total=False
         )
         cursor.execute("SELECT n FROM t")
         assert cursor.rowcount == 10_050
-        assert offsets == [0, 10_000]
+        assert service.odata_offsets == [0, 10_000]
 
     @patch("requests.Session.post")
     @patch("requests.Session.get")
@@ -1074,20 +1088,22 @@ class TestStreaming:
             option_sets.append({"yield_per": 100})  # a Core execution option from 2.0
         for options in option_sets:
             mock_post.return_value = _response(json_body={"execution_id": "h"})
-            mock_get.side_effect, offsets = self._fake_jobs(250)
+            service = FakeService.counting(250)
+            mock_get.side_effect = service.get
             with engine.connect() as conn:
                 result = conn.execution_options(**options).execute(text("SELECT n FROM t"))
                 first = result.fetchmany(10)
                 assert [r[0] for r in first] == list(range(10))
-                assert offsets == [0], options
+                assert service.odata_offsets == [0], options
                 assert len(result.fetchall()) == 240
-                assert offsets == [0, 100, 200], options
+                assert service.odata_offsets == [0, 100, 200], options
 
         # Without streaming, execute reads everything up front.
-        mock_get.side_effect, offsets = self._fake_jobs(250)
+        service = FakeService.counting(250)
+        mock_get.side_effect = service.get
         with engine.connect() as conn:
             conn.execution_options(max_row_buffer=100).execute(text("SELECT n FROM t"))
-            assert offsets == [0, 100, 200]
+            assert sorted(service.odata_offsets) == [0, 100, 200]
 
 
 class TestDialect:
@@ -1170,13 +1186,13 @@ class TestDialect:
         from sqlalchemy import table
 
         dialect = OpteryxDialect()
-        plain = table("countries", column("iso_alpha2"), schema="demo.geopolitics")
+        plain = table("countries", column("iso_alpha2"), schema="public.geopolitics")
         sql = str(select(plain.c.iso_alpha2).compile(dialect=dialect))
-        assert "FROM demo.geopolitics.countries" in sql
+        assert "FROM public.geopolitics.countries" in sql
 
-        mixed = table("Planets", column("Name"), schema="demo.Space Data")
+        mixed = table("Planets", column("Name"), schema="public.Space Data")
         sql = str(select(mixed.c.Name).compile(dialect=dialect))
-        assert 'FROM demo."Space Data"."Planets"' in sql
+        assert 'FROM public."Space Data"."Planets"' in sql
 
 
 class TestIntrospection:

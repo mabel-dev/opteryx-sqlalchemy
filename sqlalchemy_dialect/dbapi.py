@@ -23,6 +23,7 @@ from typing import Optional
 from typing import Sequence
 from typing import Tuple
 from typing import Union
+from urllib.parse import quote
 from urllib.parse import urljoin
 from concurrent.futures import ThreadPoolExecutor
 
@@ -64,6 +65,14 @@ _LONG_POLL_HELD_SECONDS = 0.5
 # Pages of a fully-read result fetched at once. Each page is an independent
 # request, so a large result reads in roughly 1/N of the time.
 _PARALLEL_PAGE_READS = 4
+
+# Rows are read from OData's /api/v4/job/{id}; the jobs service's /download is
+# deprecated. The worker numbers every result row, 0-based, in this column,
+# which OData hides and orders by. Paging on a range of it lets OData skip whole
+# files before the page, where $skip would read everything before it.
+_ROW_NUMBER_COLUMN = "__opteryx_row_number"
+# result_format -> OData $format. JSON is OData's default and needs none.
+_ODATA_FORMATS = {"json": None, "ndjson": "jsonl", "parquet": "parquet"}
 
 
 class Error(Exception):
@@ -640,16 +649,12 @@ class Cursor:
 
         logger.debug("Polling for execution_id: %s", self._statement_handle)
 
-        page_size = self._results_page_size()
-        # The first page rides along with completion only when it is the page
-        # the cursor would have read anyway; other formats read from /download.
-        first_page_rows = page_size if self._opteryx_result_format == "json" else _MIN_RESULTS_PAGE
         last_state = None
 
         while elapsed < max_wait:
             asked_at = time.monotonic()
             status, first_page = self._connection._poll_statement(  # pylint: disable=protected-access
-                self._statement_handle, num_rows=first_page_rows
+                self._statement_handle
             )
             held = time.monotonic() - asked_at >= _LONG_POLL_HELD_SECONDS
             elapsed = time.monotonic() - start_time
@@ -676,8 +681,8 @@ class Cursor:
 
             if normalized_state in ("COMPLETED", "SUCCEEDED", "INCHOATE"):
                 logger.debug("Query execution completed with state: %s", normalized_state)
-                if first_page is not None and self._opteryx_result_format != "json":
-                    first_page = {}  # completion is all it said; rows come from /download
+                # The completing poll carries the columns, their types and
+                # total_rows, but no rows: those are read from OData.
                 self._fetch_results(first_page if first_page is not None else status)
                 return
             if normalized_state == "CANCELLED":
@@ -754,6 +759,9 @@ class Cursor:
         if columns_meta and self._description is None:
             self._describe(columns_meta)
 
+        if "rows" in result:
+            return self._rows_from_objects(result["rows"] or [])
+
         data = result.get("data", [])
         if not data:
             return []
@@ -769,14 +777,33 @@ class Cursor:
                 if isinstance(col, dict)
             ]
             return self._rows_from_columnar_data(data)
-        if isinstance(data[0], dict):
-            # Row format: each dict is a row with {col1: val1, col2: val2, ...}
-            if self._description is None:
-                self._describe([{"name": name} for name in data[0]])
-            col_order = [col[0] for col in (self._description or [])]
-            return [tuple(row_dict.get(col) for col in col_order) for row_dict in data]
         # List/tuple format
         return [tuple(row) for row in data]
+
+    def _rows_from_objects(self, rows: Sequence[Dict[str, Any]]) -> List[Tuple[Any, ...]]:
+        """Row tuples from OData's row objects, in the description's column order.
+
+        The description comes from the completing poll, with each column's SQL
+        type. For result_format="json" those types turn the strings JSON carries
+        timestamps, dates and decimals as into Python values; "ndjson" keeps the values as JSON delivers them.
+        """
+        if not rows:
+            return []
+        if not self._description:
+            self._describe([{"name": name} for name in rows[0]])
+        description = self._description or []
+        columns = [col[0] for col in description]
+        if self._opteryx_result_format == "json":
+            converters = [_converter_for(col[1]) for col in description]
+        else:
+            converters = [None] * len(columns)
+        pairs = list(zip(columns, converters))
+        return [
+            tuple(
+                convert(row.get(name)) if convert else row.get(name) for name, convert in pairs
+            )
+            for row in rows
+        ]
 
     def _fetch_results(self, status_result: Optional[Dict[str, Any]] = None) -> None:
         """Start reading the results of a completed statement.
@@ -808,8 +835,8 @@ class Cursor:
             self._rowcount = len(self._rows)
 
     def _results_page_size(self) -> int:
-        # /results serves 100..10000 rows a page. Asking for a size it would
-        # clamp would make a full page look short, and end the read early.
+        # Pages are kept to 100..10000 rows (the README documents this range). A
+        # short page ends the read, so the size asked for is the size expected.
         return min(
             max(self._opteryx_max_row_buffer or _DEFAULT_PAGE_ROWS, self._arraysize, _MIN_RESULTS_PAGE),
             _MAX_RESULTS_PAGE,
@@ -1365,18 +1392,20 @@ class Connection:
         )
 
     def _poll_statement(
-        self, statement_handle: str, num_rows: int = _MIN_RESULTS_PAGE
+        self, statement_handle: str
     ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
-        """Long-poll /results once.
+        """Long-poll /results once, asking for no rows (num_rows=0).
 
         Returns (status, None) while the statement runs - the 202 body, which
         always carries `status` - or ({"status": "COMPLETED"}, first_page) once
-        it has completed, the page in the shape `_get_typed_results` returns.
+        it has completed: a page dict (see `_typed_page`) with the result's
+        columns, their types and total_rows but no rows. The rows are read
+        from OData (`_get_statement_results`).
         """
         self._check_closed()
         url = urljoin(self._data_base_url() + "/", f"api/v1/jobs/{statement_handle}/results")
         params = {
-            "num_rows": min(max(int(num_rows), _MIN_RESULTS_PAGE), _MAX_RESULTS_PAGE),
+            "num_rows": 0,
             "offset": 0,
             "wait": self._long_poll_wait(),
         }
@@ -1409,61 +1438,6 @@ class Connection:
             return payload, None
         return {"status": "COMPLETED"}, _typed_page(payload)
 
-    def _get_typed_results(
-        self,
-        statement_handle: str,
-        num_rows: Optional[int] = None,
-        offset: Optional[int] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """Get one page of results from the /results endpoint, with column types.
-
-        The endpoint returns the page column by column, each column carrying its
-        SQL type name ({"name", "type", "values"}), which is what lets the cursor
-        report type codes and return datetime/date/Decimal values instead of the
-        strings JSON carries them as.
-
-        Returns:
-            {"columns": [{"name", "type"}], "data": [<columnar>], "total_rows": n},
-            or None when the endpoint can't serve this job (the caller then falls
-            back to /download). Authentication failures raise OperationalError.
-        """
-        url = urljoin(self._data_base_url() + "/", f"api/v1/jobs/{statement_handle}/results")
-        requested = _DEFAULT_PAGE_ROWS if num_rows is None else int(num_rows)
-        params = {
-            "num_rows": min(max(requested, _MIN_RESULTS_PAGE), _MAX_RESULTS_PAGE),
-            "offset": int(offset or 0),
-        }
-        logger.debug(
-            "Fetching typed results for execution_id: %s (num_rows=%s, offset=%s)",
-            statement_handle,
-            params["num_rows"],
-            params["offset"],
-        )
-        try:
-            response = self._do_request_with_retry(
-                lambda: self._session.get(url, params=params, timeout=self._timeout)
-            )
-            if response.status_code != 200:
-                # 202 means "not finished"; the poll loop only gets here once the
-                # job is COMPLETED, so treat anything else as "use /download".
-                logger.debug("Results endpoint returned HTTP %s", response.status_code)
-                return None
-            payload = response.json()
-        except requests.exceptions.HTTPError as e:
-            if e.response is not None and e.response.status_code in (401, 403):
-                try:
-                    detail = e.response.json().get("detail", str(e))
-                except (ValueError, json.JSONDecodeError):
-                    detail = e.response.text or str(e)
-                raise OperationalError(f"Authentication error: {detail}") from e
-            logger.debug("Results endpoint unavailable (%s), falling back to /download", e)
-            return None
-        except (requests.exceptions.RequestException, ValueError) as e:
-            logger.debug("Error fetching typed results: %s, falling back to /download", e)
-            return None
-
-        return _typed_page(payload)
-
     def _get_statement_results(
         self,
         statement_handle: str,
@@ -1471,105 +1445,126 @@ class Connection:
         offset: Optional[int] = None,
         file_format: str = "json",
     ) -> Dict[str, Any]:
-        """Get one page of results for a completed statement.
+        """One page of a completed statement's rows, from OData's /api/v4/job/{id}.
+
+        OData is the only place rows are read from; the jobs service is asked
+        only whether the job has finished and what its columns are. OData returns
+        a job's rows in the job's own order. The page starting at `offset` is
+        asked for as a range of the result's row numbers; a job stored without
+        them (OData then answers 400) is paged with $skip.
 
         Args:
             statement_handle: The execution ID returned by submit
             num_rows: Maximum number of rows to return
             offset: Row offset for pagination
-            file_format: "json" (default: typed, column-by-column pages from
-                /results), "ndjson" (untyped rows from /download) or "parquet"
-                (/download as Parquet, needs the optional rugo dependency)
+            file_format: "json" (default), "ndjson" (JSON lines) or "parquet"
+                (needs the optional rugo dependency)
 
         Returns:
-            Dictionary containing the result data in a format compatible with process_result_page.
-        """
-        if file_format == "json":
-            typed = self._get_typed_results(statement_handle, num_rows=num_rows, offset=offset)
-            if typed is not None:
-                return typed
-        if file_format == "ndjson":
-            file_format = "json"
+            {"rows": [<row object>, ...]}
 
-        url = urljoin(self._data_base_url() + "/", f"api/v1/jobs/{statement_handle}/download")
-        params: Dict[str, Any] = {"file_format": file_format}
-        if num_rows is not None:
-            params["limit"] = int(num_rows)
-        if offset is not None:
-            params["offset"] = int(offset)
+        Raises:
+            OperationalError: authentication failed, the results have expired,
+                or OData couldn't be reached.
+            ProgrammingError: OData has no results for this job.
+            DatabaseError: any other failure reading them.
+        """
+        if file_format not in _ODATA_FORMATS:
+            raise NotSupportedError(f"Unknown result_format {file_format!r}")
+        self._check_closed()
+
+        url = urljoin(
+            self._odata_base_url() + "/", f"api/v4/job/{quote(statement_handle, safe='')}"
+        )
+        start = int(offset or 0)
+        params: Dict[str, Any] = {"$top": int(num_rows or _DEFAULT_PAGE_ROWS)}
+        if start:
+            params["$filter"] = f"{_ROW_NUMBER_COLUMN} ge {start}"
+        if _ODATA_FORMATS[file_format]:
+            params["$format"] = _ODATA_FORMATS[file_format]
 
         logger.debug(
-            "Fetching results for execution_id: %s (limit=%s, offset=%s, file_format=%s)",
+            "Fetching results from OData for execution_id: %s (top=%s, offset=%s, format=%s)",
             statement_handle,
-            num_rows,
-            offset,
+            params["$top"],
+            start,
             file_format,
         )
 
-        try:
-            response = self._do_request_with_retry(
+        def fetch() -> requests.Response:
+            return self._do_request_with_retry(
                 lambda: self._session.get(url, params=params, timeout=self._timeout)
             )
 
-            if file_format == "parquet":
-                try:
-                    from rugo import parquet as rugo_parquet
-                except ImportError as e:
-                    raise NotSupportedError(
-                        'result_format="parquet" needs the optional rugo dependency: '
-                        "pip install 'opteryx-sqlalchemy[parquet]'"
-                    ) from e
-
-                rows = []
-                columns: Optional[List[str]] = None
-                with rugo_parquet.read_parquet(bytes(response.content)) as reader:
-                    for morsel in reader:
-                        if columns is None:
-                            columns = [
-                                name.decode("utf-8") if isinstance(name, bytes) else name
-                                for name in morsel.column_names
-                            ]
-                        for row in morsel:
-                            rows.append(dict(zip(columns, row)))
-
-                result = {"data": rows, "columns": [{"name": col} for col in (columns or [])]}
-                logger.debug("Fetched %d rows from download endpoint (parquet)", len(rows))
-                return result
-
-            # The download endpoint returns NDJSON (newline-delimited JSON)
-            # Parse each line as a separate JSON object (row)
-            rows = []
-            columns = None
-            for line in response.text.strip().split("\n"):
-                if line:
-                    row_dict = json.loads(line)
-                    if columns is None:
-                        # Extract column names from first row
-                        columns = list(row_dict.keys())
-                    rows.append(row_dict)
-
-            # Convert to the format expected by process_result_page
-            result = {"data": rows, "columns": [{"name": col} for col in (columns or [])]}
-
-            logger.debug("Fetched %d rows from download endpoint", len(rows))
-            return result
+        try:
+            try:
+                response = fetch()
+            except requests.exceptions.HTTPError as e:
+                if not (
+                    "$filter" in params
+                    and e.response is not None
+                    and e.response.status_code == 400
+                ):
+                    raise
+                # Stored before results carried row numbers: page by position.
+                del params["$filter"]
+                params["$skip"] = start
+                response = fetch()
         except requests.exceptions.HTTPError as e:
-            if e.response is not None:
-                # Authentication/authorization errors should raise OperationalError
-                if e.response.status_code in (401, 403):
-                    try:
-                        detail = e.response.json().get("detail", str(e))
-                    except (ValueError, json.JSONDecodeError):
-                        detail = e.response.text or str(e)
-                    logger.error("Authentication error fetching results: %s", detail)
-                    raise OperationalError(f"Authentication error: {detail}") from e
-            # For other HTTP errors, fall back to status endpoint
-            logger.debug("Download endpoint unavailable, falling back to status endpoint")
+            if e.response is None:
+                raise DatabaseError(f"HTTP error reading results: {e}") from e
+            status_code = e.response.status_code
+            try:
+                detail = e.response.json().get("detail", str(e))
+            except (ValueError, json.JSONDecodeError, AttributeError):
+                detail = e.response.text or str(e)
+            logger.error("HTTP error %d reading results from OData: %s", status_code, detail)
+            if status_code in (401, 403):
+                raise OperationalError(f"Authentication error: {detail}") from e
+            if status_code == 410:
+                raise OperationalError(f"Results have expired: {detail}") from e
+            if status_code == 404:
+                raise ProgrammingError(f"Results not found: {detail}") from e
+            raise DatabaseError(f"HTTP error reading results: {detail}") from e
         except requests.exceptions.RequestException as e:
-            logger.debug("Error fetching from download endpoint: %s, falling back", e)
+            logger.error("Connection error reading results from OData: %s", e)
+            raise OperationalError(f"Connection error: {e}") from e
 
-        # Fallback to status endpoint if dedicated download endpoint is unavailable
-        return self._get_statement_status(statement_handle)
+        try:
+            if file_format == "parquet":
+                rows = self._rows_from_parquet(response.content)
+            elif file_format == "ndjson":
+                rows = [json.loads(line) for line in response.text.splitlines() if line.strip()]
+            else:
+                rows = response.json().get("value") or []
+        except (ValueError, AttributeError) as e:
+            raise DatabaseError(f"Malformed results from OData: {e}") from e
+
+        logger.debug("Fetched %d rows from OData", len(rows))
+        return {"rows": rows}
+
+    @staticmethod
+    def _rows_from_parquet(content: bytes) -> List[Dict[str, Any]]:
+        try:
+            from rugo import parquet as rugo_parquet
+        except ImportError as e:
+            raise NotSupportedError(
+                'result_format="parquet" needs the optional rugo dependency: '
+                "pip install 'opteryx-sqlalchemy[parquet]'"
+            ) from e
+
+        rows: List[Dict[str, Any]] = []
+        columns: Optional[List[str]] = None
+        with rugo_parquet.read_parquet(bytes(content)) as reader:
+            for morsel in reader:
+                if columns is None:
+                    columns = [
+                        name.decode("utf-8") if isinstance(name, bytes) else name
+                        for name in morsel.column_names
+                    ]
+                for row in morsel:
+                    rows.append(dict(zip(columns, row)))
+        return rows
 
     def close(self) -> None:
         """Close the connection."""

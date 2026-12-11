@@ -42,8 +42,8 @@ class OpteryxIdentifierPreparer(compiler.IdentifierPreparer):
 
     Opteryx datasets are addressed as ``workspace.collection.dataset`` and the
     dialect reports ``workspace.collection`` as the schema. The default
-    preparer quotes that as one identifier (``"demo.geopolitics"``); quoting
-    part by part renders the name users write (``demo.geopolitics.countries``)
+    preparer quotes that as one identifier (``"public.geopolitics"``); quoting
+    part by part renders the name users write (``public.geopolitics.countries``)
     and only quotes a part that needs it.
     """
 
