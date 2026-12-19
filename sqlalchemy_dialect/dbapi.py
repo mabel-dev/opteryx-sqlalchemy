@@ -1274,6 +1274,9 @@ class Connection:
             "client_info": {
                 "application_name": "opteryx-sqlalchemy",
                 "application_version": __version__,
+                # Where jobs.opteryx files the job: /jobs/recent?channel=
+                # lists one channel, so these stay out of Studio's history.
+                "channel": "api-sqlalchemy",
             },
         }
         if parameters:
