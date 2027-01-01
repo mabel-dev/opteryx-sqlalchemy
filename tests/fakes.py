@@ -22,7 +22,7 @@ class FakeService:
     /results long-polls answer 202 for each state in `running`, then the
     result's columns and total_rows with no rows (num_rows=0), as the jobs
     service does. OData's /api/v4/job/{id} serves `rows` as row objects, paged
-    by a row-number $filter or by $skip.
+    by $skip.
     """
 
     def __init__(
@@ -31,15 +31,17 @@ class FakeService:
         columns=(("n", "INT64"),),
         running=(),
         include_total=True,
-        row_numbers=True,
         odata_status=None,
+        odata_failures=(),
     ):
         self.rows = list(rows or [])
         self.columns = list(columns)
         self.running = list(running)
         self.include_total = include_total
-        self.row_numbers = row_numbers
         self.odata_status = odata_status
+        # Answers for the first OData reads, in order, before they succeed: an
+        # HTTP status code, or an exception to raise.
+        self.odata_failures = list(odata_failures)
         self.calls = []
 
     @classmethod
@@ -74,16 +76,15 @@ class FakeService:
         return response(200, body)
 
     def _odata(self, params):
+        if self.odata_failures:
+            failure = self.odata_failures.pop(0)
+            if isinstance(failure, Exception):
+                raise failure
+            return response(failure, {"detail": "transient"})
         if self.odata_status:
             return response(self.odata_status, {"detail": "nope"})
-        if "$filter" in params:
-            if not self.row_numbers:
-                return response(400, {"detail": "unknown column __opteryx_row_number"})
-            column, op, value = params["$filter"].split()
-            assert (column, op) == ("__opteryx_row_number", "ge")
-            offset = int(value)
-        else:
-            offset = int(params.get("$skip", 0))
+        assert "$filter" not in params, "pages are $skip"
+        offset = int(params.get("$skip", 0))
         page = self.rows[offset : offset + params["$top"]]
         if params.get("$format") == "jsonl":
             return response(200, text="".join(json.dumps(row) + "\n" for row in page))
@@ -97,8 +98,5 @@ class FakeService:
     def odata_offsets(self):
         offsets = []
         for _, params in self.odata_calls:
-            if "$filter" in params:
-                offsets.append(int(params["$filter"].split()[-1]))
-            else:
-                offsets.append(int(params.get("$skip", 0)))
+            offsets.append(int(params.get("$skip", 0)))
         return offsets

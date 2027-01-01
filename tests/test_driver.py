@@ -870,6 +870,7 @@ class TestTypedResults:
         with (
             patch("requests.Session.post") as mock_post,
             patch("requests.Session.get", side_effect=service.get),
+            patch("sqlalchemy_dialect.dbapi.time.sleep"),
         ):
             mock_post.return_value = _response(json_body={"execution_id": "h"})
             conn = dbapi.Connection()
@@ -912,7 +913,7 @@ class TestTypedResults:
         # Rows were read from OData's job route, not the jobs service.
         (url, params), = service.odata_calls
         assert url == "http://odata.opteryx.app:8000/api/v4/job/h"
-        assert params == {"$top": 10_000}
+        assert params == {"$top": 25_000}
 
     def test_empty_result_keeps_columns(self):
         """An empty result declares its columns: no phantom row, and no read for rows."""
@@ -930,18 +931,14 @@ class TestTypedResults:
         _, rows = self._run(service)
         assert rows == [("a", 1)]
 
-    def test_later_pages_ask_for_a_range_of_row_numbers(self):
+    def test_later_pages_are_asked_for_with_skip(self):
         service = FakeService.counting(150)
         _, rows = self._run(service, _opteryx_max_row_buffer=100)
         assert [r[0] for r in rows] == list(range(150))
-        filters = [params.get("$filter") for _, params in service.odata_calls]
-        assert filters == [None, "__opteryx_row_number ge 100"]
-
-    def test_results_without_row_numbers_are_paged_with_skip(self):
-        service = FakeService.counting(150, row_numbers=False)
-        _, rows = self._run(service, _opteryx_max_row_buffer=100)
-        assert [r[0] for r in rows] == list(range(150))
-        assert service.odata_calls[-1][1] == {"$top": 100, "$skip": 100}
+        assert [params for _, params in service.odata_calls] == [
+            {"$top": 100},
+            {"$top": 100, "$skip": 100},
+        ]
 
     @pytest.mark.parametrize(
         "status_code,error",
@@ -965,6 +962,37 @@ class TestTypedResults:
         ]  # fmt: skip
         assert row_reads == []
 
+    @pytest.mark.parametrize(
+        "failure",
+        [500, 502, 503, 504, requests.exceptions.ConnectionError("reset"), requests.exceptions.Timeout()],
+        ids=["500", "502", "503", "504", "connection", "timeout"],
+    )
+    def test_a_page_that_fails_once_is_retried(self, failure):
+        service = FakeService.counting(2, odata_failures=[failure])
+        _, rows = self._run(service)
+        assert rows == [(0,), (1,)]
+        assert len(service.odata_calls) == 2
+
+    def test_a_page_is_retried_only_once(self):
+        service = FakeService.counting(2, odata_failures=[503, 503])
+        with pytest.raises(dbapi.DatabaseError, match="HTTP error"):
+            self._run(service)
+        assert len(service.odata_calls) == 2
+
+    @pytest.mark.parametrize("status_code", [400, 401, 404, 409, 410])
+    def test_client_errors_are_not_retried(self, status_code):
+        service = FakeService.counting(2, odata_failures=[status_code])
+        with pytest.raises(dbapi.DatabaseError):
+            self._run(service)
+        assert len(service.odata_calls) == 1
+
+    def test_one_failed_page_of_many_is_retried(self):
+        """A large result read in parallel survives one page failing once."""
+        service = FakeService.counting(250, odata_failures=[500])
+        _, rows = self._run(service, _opteryx_max_row_buffer=100)
+        assert [r[0] for r in rows] == list(range(250))
+        assert len(service.odata_calls) == 4
+
     def test_unreachable_odata_is_an_operational_error(self):
         service = FakeService.counting(2)
 
@@ -976,6 +1004,7 @@ class TestTypedResults:
         with (
             patch("requests.Session.post") as mock_post,
             patch("requests.Session.get", side_effect=get),
+            patch("sqlalchemy_dialect.dbapi.time.sleep"),
         ):
             mock_post.return_value = _response(json_body={"execution_id": "h"})
             with pytest.raises(dbapi.OperationalError, match="Connection error"):
@@ -1067,13 +1096,13 @@ class TestStreaming:
     @patch("requests.Session.post")
     @patch("requests.Session.get")
     def test_page_size_is_clamped(self, mock_get, mock_post):
-        """A buffer above 10000 used to make a full page look short and end the read."""
+        """A buffer above OData's 25000-row limit used to make a full page look short."""
         cursor, service = self._cursor(
-            mock_get, mock_post, total=10_050, stream=False, page=20_000, include_total=False
+            mock_get, mock_post, total=25_050, stream=False, page=50_000, include_total=False
         )
         cursor.execute("SELECT n FROM t")
-        assert cursor.rowcount == 10_050
-        assert service.odata_offsets == [0, 10_000]
+        assert cursor.rowcount == 25_050
+        assert service.odata_offsets == [0, 25_000]
 
     @patch("requests.Session.post")
     @patch("requests.Session.get")
