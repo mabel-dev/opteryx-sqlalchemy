@@ -155,7 +155,7 @@ with engine.connect() as conn:
         ...
 ```
 
-The first page is downloaded when the query finishes, and each later page when you read past the end of the one before. Rows you've already read are dropped, so memory holds about one page. `max_row_buffer` (or the `yield_per` size) sets the page size, which is kept between 100 and 10,000 rows; it defaults to 10,000.
+The first page is downloaded when the query finishes, and each later page when you read past the end of the one before. Rows you've already read are dropped, so memory holds about one page. `max_row_buffer` (or the `yield_per` size) sets the page size, which is kept between 100 and 25,000 rows; it defaults to 25,000.
 
 pandas doesn't turn streaming on for `chunksize`, so set it on the connection:
 
@@ -241,7 +241,7 @@ Schemas appear as `workspace.collection` and tables as the datasets in it. Super
   - DATE becomes a `date` and TIME a `time`.
   - DECIMAL becomes a `decimal.Decimal`. The results API sends decimals as JSON numbers, so values with more than 15 significant digits may lose precision.
 - Rows are read from the OData API's `GET /api/v4/job/{job_id}` on the `odata.` host; the jobs service only runs the query and reports its status and column types. The `result_format` execution option picks the format pages are fetched in. `"json"` (the default) converts timestamps, dates and decimals to Python values using the column types. `"ndjson"` reads JSON lines and keeps values as JSON delivers them, so timestamps are strings. `"parquet"` reads Parquet and needs the `[parquet]` extra. Rows are never read from the jobs service: if OData can't serve them, the cursor raises an error (`OperationalError` when the results have expired, sign-in fails or OData can't be reached).
-- Results are fetched in pages. By default every page is downloaded before the first row is returned; with `stream_results` or `yield_per`, pages are downloaded as rows are read (see [Streaming large results](#streaming-large-results)). While streaming, `rowcount` comes from the server's row total, or is -1 if the server doesn't send one.
+- Results are fetched in pages. A page that fails with a server error (500, 502, 503 or 504), a dropped connection or a timeout is asked for once more before the query fails. By default every page is downloaded before the first row is returned; with `stream_results` or `yield_per`, pages are downloaded as rows are read (see [Streaming large results](#streaming-large-results)). While streaming, `rowcount` comes from the server's row total, or is -1 if the server doesn't send one.
 - If execution fails or times out, the DBAPI will raise an appropriate exception (subclass of DatabaseError/OperationalError).
 - `cursor.execute_async(sql)` submits a statement and returns once the job exists; `cursor.statement_handle` is then the job ID, and fetching (or reading `description`/`rowcount`) waits for the job as `execute` would. `cursor.cancel(statement_handle=None)` asks the service to stop a running job (the cursor's own by default) and returns whether it was cancelled; only the client that submitted a job can cancel it. A cursor waiting on a cancelled job raises `OperationalError`.
 
