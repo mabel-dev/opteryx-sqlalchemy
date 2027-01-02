@@ -32,8 +32,9 @@ from . import dbapi
 logger = logging.getLogger("sqlalchemy.dialects.opteryx")
 
 # OData `source` values listed as tables vs views. Materialized views are
-# reported as views: they are read like one and can't be written to.
-_TABLE_SOURCES = frozenset({"Table"})
+# reported as views: they are read like one and can't be written to. An external
+# table is one in a workspace's own catalog, such as Iceberg.
+_TABLE_SOURCES = frozenset({"Table", "ExternalTable"})
 _VIEW_SOURCES = frozenset({"View", "MaterializedView"})
 
 
