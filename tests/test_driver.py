@@ -1248,6 +1248,17 @@ class TestIntrospection:
         ]
         assert "an_mv" not in dialect.get_table_names(sa_connection, schema="public.examples")
 
+    def test_get_table_names_includes_external_tables(self):
+        """Tables in a workspace's own catalog, as all of `public`'s are."""
+        document = [
+            {"name": "public.security.cisa_kev", "kind": "EntitySet", "source": "ExternalTable"},
+            {"name": "public.security.refresh", "kind": "EntitySet", "source": "Task"},
+        ]
+        sa_connection, _ = self._fake_sa_connection(document)
+        dialect = OpteryxDialect()
+        assert dialect.get_table_names(sa_connection, schema="public.security") == ["cisa_kev"]
+        assert dialect.get_view_names(sa_connection, schema="public.security") == []
+
     def test_schema_scope_is_exact(self):
         """A schema matches its own datasets only, not those of a longer dotted prefix."""
         document = [
